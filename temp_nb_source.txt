@@ -1,0 +1,376 @@
+# Bài tập lớn: Phân tích Phân bố xác suất và Mô hình Đa hồi quy dự báo giá trị khách hàng
+
+**Dataset:** Online Retail (UCI ML Repository)  
+**Nội dung:**
+1. Chuẩn bị và làm sạch dữ liệu
+2. Tạo bảng mức khách hàng (RFM + biến phụ)
+3. Phân tích phân bố xác suất (mô tả, đồ thị, kiểm định)
+4. Xây dựng mô hình đa hồi quy dự báo giá trị khách hàng (Monetary)
+5. Kiểm định giả định và đánh giá mô hình
+
+---
+## Bước 0: Cài đặt thư viện và import
+
+Chạy lệnh sau nếu thiếu thư viện:
+```bash
+pip install pandas numpy scipy matplotlib seaborn statsmodels scikit-learn openpyxl
+```
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+from scipy import stats
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+import statsmodels.api as sm
+from statsmodels.stats.outliers_influence import variance_inflation_factor
+import warnings
+warnings.filterwarnings('ignore')
+
+plt.rcParams['figure.figsize'] = (10, 5)
+sns.set_style('whitegrid')
+
+---
+## Bước 1: Tải và đọc dữ liệu
+
+Đặt file **Online Retail.xlsx** trong thư mục `data/`. Nếu chưa có, có thể tải từ:
+https://archive.ics.uci.edu/ml/machine-learning-databases/00352/Online%20Retail.xlsx
+
+# Đường dẫn tới file (điều chỉnh nếu cần)
+DATA_PATH = 'Online Retail.xlsx'
+
+# Đọc sheet đầu tiên
+df = pd.read_excel(DATA_PATH, sheet_name=0)
+
+print('Kích thước:', df.shape)
+print('\n5 dòng đầu:')
+df.head()
+
+df.info()
+df.describe(include='all')
+
+---
+## Bước 2: Làm sạch dữ liệu (Data Cleaning)
+
+- Loại đơn hủy (InvoiceNo bắt đầu bằng 'c')
+- Bỏ dòng có Quantity <= 0 hoặc UnitPrice <= 0
+- Bỏ dòng thiếu CustomerID
+- Tạo biến **Revenue** = Quantity × UnitPrice
+
+n_raw = len(df)
+
+# Loại đơn hủy (cancelled)
+df['InvoiceNo'] = df['InvoiceNo'].astype(str)
+df = df[~df['InvoiceNo'].str.startswith('c', na=False)]
+n_after_cancel = len(df)
+print(f'Loại đơn hủy: {n_raw - n_after_cancel} dòng')
+
+# Loại Quantity <= 0, UnitPrice <= 0
+df = df[(df['Quantity'] > 0) & (df['UnitPrice'] > 0)]
+n_after_qty = len(df)
+print(f'Loại Quantity/UnitPrice <= 0: {n_after_cancel - n_after_qty} dòng')
+
+# Bỏ dòng thiếu CustomerID
+df = df.dropna(subset=['CustomerID'])
+df['CustomerID'] = df['CustomerID'].astype(int)
+n_final = len(df)
+print(f'Loại thiếu CustomerID: {n_after_qty - n_final} dòng')
+print(f'Còn lại: {n_final} dòng')
+
+# Tạo Revenue
+df['Revenue'] = df['Quantity'] * df['UnitPrice']
+df.head()
+
+---
+## Bước 3: Tạo bảng mức khách hàng (Customer-level)
+
+Gộp theo **CustomerID**, tạo các biến:
+- **Recency:** số ngày từ lần mua cuối đến ngày cuối trong dataset
+- **Frequency:** số đơn hàng (số InvoiceNo duy nhất)
+- **Monetary:** tổng Revenue (giá trị khách hàng)
+- **AvgOrderValue:** doanh thu trung bình mỗi đơn
+- **TotalQuantity:** tổng Quantity
+- **NumProducts:** số sản phẩm khác nhau đã mua
+
+max_date = df['InvoiceDate'].max()
+
+customer = df.groupby('CustomerID').agg(
+    Recency=('InvoiceDate', lambda x: (max_date - x.max()).days),
+    Frequency=('InvoiceNo', 'nunique'),
+    Monetary=('Revenue', 'sum'),
+    TotalQuantity=('Quantity', 'sum'),
+    NumProducts=('StockCode', 'nunique'),
+    Country=('Country', 'first')
+).reset_index()
+
+customer['AvgOrderValue'] = customer['Monetary'] / customer['Frequency']
+
+print('Bảng customer (5 dòng đầu):')
+customer.head()
+print('\nKích thước:', customer.shape)
+
+# Loại khách có Monetary <= 0 (nếu còn sót)
+customer = customer[customer['Monetary'] > 0].copy()
+print('Sau khi loại Monetary <= 0:', len(customer), 'khách')
+customer.describe()
+
+---
+## Bước 4: Phân tích phân bố xác suất
+
+### 4.1 Thống kê mô tả (Mean, Median, Std, Skewness, Kurtosis)
+
+vars_trans = ['Quantity', 'UnitPrice', 'Revenue']
+vars_customer = ['Recency', 'Frequency', 'Monetary', 'AvgOrderValue', 'TotalQuantity', 'NumProducts']
+
+def describe_distribution(series):
+    s = series.dropna()
+    return pd.Series({
+        'count': s.count(),
+        'mean': s.mean(),
+        'median': s.median(),
+        'std': s.std(),
+        'min': s.min(),
+        'max': s.max(),
+        'skewness': s.skew(),
+        'kurtosis': s.kurtosis()
+    })
+
+print('=== Mức giao dịch (transaction) ===')
+display(df[vars_trans].apply(describe_distribution))
+print('\n=== Mức khách hàng (customer) ===')
+display(customer[vars_customer].apply(describe_distribution))
+
+### 4.2 Trực quan hóa phân bố – Histogram + KDE + Boxplot
+
+Biến lệch phải (skewness > 0) thường: Revenue, Monetary, Frequency, Quantity.
+
+fig, axes = plt.subplots(2, 3, figsize=(14, 10))
+axes = axes.flatten()
+for i, col in enumerate(vars_customer):
+    ax = axes[i]
+    customer[col].hist(bins=50, density=True, alpha=0.6, color='steelblue', edgecolor='black', ax=ax)
+    customer[col].plot(kind='kde', ax=ax, color='darkred', linewidth=2)
+    ax.set_title(col)
+    ax.set_xlabel('')
+plt.suptitle('Phân bố các biến mức khách hàng (Histogram + KDE)', fontsize=12, y=1.02)
+plt.tight_layout()
+plt.show()
+
+fig, axes = plt.subplots(2, 3, figsize=(14, 8))
+axes = axes.flatten()
+for i, col in enumerate(vars_customer):
+    customer.boxplot(column=col, ax=axes[i])
+    axes[i].set_title(col)
+plt.suptitle('Boxplot các biến mức khách hàng', fontsize=12, y=1.02)
+plt.tight_layout()
+plt.show()
+
+### 4.3 Q-Q plot (so sánh với phân bố chuẩn)
+
+Điểm gần đường chéo → gần chuẩn; lệch đuôi → lệch phải/trái.
+
+fig, axes = plt.subplots(2, 3, figsize=(14, 10))
+axes = axes.flatten()
+for i, col in enumerate(vars_customer):
+    stats.probplot(customer[col].dropna(), dist='norm', plot=axes[i])
+    axes[i].set_title(f'Q-Q plot: {col}')
+plt.suptitle('Q-Q plot so với phân bố chuẩn', fontsize=12, y=1.02)
+plt.tight_layout()
+plt.show()
+
+### 4.4 Kiểm định phân bố chuẩn (Normality)
+
+- **Shapiro-Wilk:** phù hợp mẫu nhỏ; với mẫu lớn thường bác bỏ H0 (không chuẩn).
+- **D'Agostino-Pearson:** dựa trên skewness và kurtosis.
+
+Lấy mẫu 5000 quan sát cho Shapiro-Wilk (giới hạn cỡ mẫu).
+
+np.random.seed(42)
+sample_size = min(5000, len(customer))
+sample_customer = customer.sample(n=sample_size)
+
+norm_results = []
+for col in vars_customer:
+    data = sample_customer[col].dropna()
+    stat_sw, p_sw = stats.shapiro(data)
+    stat_dp, p_dp = stats.normaltest(data)
+    norm_results.append({
+        'Biến': col,
+        'Shapiro-Wilk stat': round(stat_sw, 4),
+        'Shapiro-Wilk p-value': round(p_sw, 4),
+        "D'Agostino-Pearson p-value": round(p_dp, 4)
+    })
+
+pd.DataFrame(norm_results)
+
+**Kết luận phân bố:** p-value < 0.05 → bác bỏ H0 (dữ liệu không chuẩn). Monetary, Frequency thường lệch phải → có thể dùng **log(Monetary)** hoặc **log(Frequency)** khi xây dựng mô hình hồi quy.
+
+---
+## Bước 5: Chuẩn bị dữ liệu cho mô hình Đa hồi quy
+
+- **Y (biến mục tiêu):** Monetary hoặc log(Monetary)
+- **X:** Recency, Frequency, AvgOrderValue, TotalQuantity, NumProducts; Country (one-hot hoặc gom nhóm)
+- Chia train/test 80-20; chuẩn hóa biến số (optional, để so sánh hệ số).
+
+# Chọn biến và xử lý Country (gom UK vs Non-UK để ít biến)
+customer['IsUK'] = (customer['Country'] == 'United Kingdom').astype(int)
+
+feature_cols = ['Recency', 'Frequency', 'AvgOrderValue', 'TotalQuantity', 'NumProducts', 'IsUK']
+X = customer[feature_cols].copy()
+
+# Biến mục tiêu: log(Monetary) thường phù hợp hơn do phân bố lệch phải
+y_raw = customer['Monetary']
+y = np.log1p(customer['Monetary'])  # log(1 + Monetary)
+
+# Split cùng lúc để đảm bảo các tập X/y/y_raw khớp nhau theo index
+X_train, X_test, y_train, y_test, y_train_raw, y_test_raw = train_test_split(
+    X, y, y_raw, test_size=0.2, random_state=42
+)
+
+# Chuẩn hóa (dùng fit trên train, transform cả train và test)
+scaler = StandardScaler()
+X_train_scaled = scaler.fit_transform(X_train)
+X_test_scaled = scaler.transform(X_test)
+
+X_train_scaled = pd.DataFrame(X_train_scaled, columns=feature_cols, index=X_train.index)
+X_test_scaled = pd.DataFrame(X_test_scaled, columns=feature_cols, index=X_test.index)
+
+print('Train size:', len(X_train), '| Test size:', len(X_test))
+
+---
+## Bước 6: Fit mô hình Đa hồi quy OLS
+
+Mô hình: $Y = \beta_0 + \beta_1 X_1 + \ldots + \varepsilon$ với Y = log(1+Monetary).
+
+X_train_const = sm.add_constant(X_train_scaled)
+model = sm.OLS(y_train, X_train_const).fit()
+print(model.summary())
+
+---
+## Bước 7: Kiểm định giả định mô hình hồi quy
+
+### 7.1 Residual vs Fitted (tuyến tính, homoscedasticity)
+
+fitted = model.fittedvalues
+residuals = model.resid
+
+fig, axes = plt.subplots(1, 2, figsize=(12, 5))
+axes[0].scatter(fitted, residuals, alpha=0.5)
+axes[0].axhline(0, color='red', linestyle='--')
+axes[0].set_xlabel('Fitted values')
+axes[0].set_ylabel('Residuals')
+axes[0].set_title('Residual vs Fitted')
+
+stats.probplot(residuals, dist='norm', plot=axes[1])
+axes[1].set_title('Q-Q plot phần dư')
+plt.tight_layout()
+plt.show()
+
+### 7.2 Kiểm định Breusch-Pagan (homoscedasticity)
+
+H0: phương sai sai số đồng đều. p < 0.05 → vi phạm.
+
+from statsmodels.stats.diagnostic import het_breuschpagan
+
+bp_lm, bp_pvalue, _, _ = het_breuschpagan(residuals, X_train_const)
+print(f'Breusch-Pagan: LM stat = {bp_lm:.4f}, p-value = {bp_pvalue:.4f}')
+print('Kết luận: Vi phạm homoscedasticity' if bp_pvalue < 0.05 else 'Không đủ bằng chứng vi phạm (p >= 0.05)')
+
+### 7.3 Đa cộng tuyến (VIF)
+
+VIF > 5 hoặc 10 → đa cộng tuyến đáng kể.
+
+vif_data = pd.DataFrame()
+vif_data['Biến'] = X_train_const.columns
+vif_data['VIF'] = [variance_inflation_factor(X_train_const.values, i) for i in range(X_train_const.shape[1])]
+vif_data
+
+### 7.4 Điểm có ảnh hưởng (Cook's distance)
+
+Cook's distance > 1 (hoặc 4/n) → quan sát có ảnh hưởng lớn.
+
+influence = model.get_influence()
+cooks = influence.cooks_distance[0]
+
+plt.figure(figsize=(10, 4))
+plt.stem(range(len(cooks)), cooks, basefmt=' ')
+plt.axhline(y=4/len(cooks), color='r', linestyle='--', label='4/n')
+plt.axhline(y=1, color='orange', linestyle='--', label='1')
+plt.xlabel('Chỉ số quan sát')
+plt.ylabel("Cook's distance")
+plt.legend()
+plt.title("Cook's distance")
+plt.tight_layout()
+plt.show()
+
+print('Số quan sát có Cook > 4/n:', (cooks > 4/len(cooks)).sum())
+print('Số quan sát có Cook > 1:', (cooks > 1).sum())
+
+---
+## Bước 8: Đánh giá dự báo và diễn giải mô hình
+
+Dự báo trên tập test; vì Y = log(1+Monetary), cần chuyển về Monetary: **exp(pred) - 1** để tính MAE/RMSE theo đơn vị tiền.
+
+X_test_const = sm.add_constant(X_test_scaled)
+y_pred_log = model.predict(X_test_const)
+y_pred_monetary = np.expm1(y_pred_log)  # exp(y) - 1
+
+from sklearn.metrics import mean_absolute_error, mean_squared_error
+
+mae = mean_absolute_error(y_test_raw, y_pred_monetary)
+rmse = np.sqrt(mean_squared_error(y_test_raw, y_pred_monetary))
+mape = np.mean(np.abs((y_test_raw - y_pred_monetary) / (y_test_raw + 1))) * 100  # tránh chia 0
+
+print('Đánh giá trên tập TEST (đơn vị Monetary - GBP):')
+print(f'  MAE:  {mae:.2f}')
+print(f'  RMSE: {rmse:.2f}')
+print(f'  MAPE: {mape:.2f}%')
+print(f'  R² (train): {model.rsquared:.4f}')
+print(f'  R² adj (train): {model.rsquared_adj:.4f}')
+
+# Plot trên thang tiền (Monetary)
+plt.figure(figsize=(6, 5))
+plt.scatter(y_test_raw, y_pred_monetary, alpha=0.5)
+lim = max(float(np.max(y_test_raw)), float(np.max(y_pred_monetary)))
+plt.plot([0, lim], [0, lim], 'r--', label='Lý tưởng')
+plt.xlabel('Monetary thực tế')
+plt.ylabel('Monetary dự báo')
+plt.title('Thực tế vs Dự báo (test set)')
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# Plot trên thang log để tránh outlier “bẹp” đồ thị
+plt.figure(figsize=(6, 5))
+plt.scatter(np.log1p(y_test_raw), np.log1p(y_pred_monetary), alpha=0.5)
+lim_log = max(float(np.max(np.log1p(y_test_raw))), float(np.max(np.log1p(y_pred_monetary))))
+plt.plot([0, lim_log], [0, lim_log], 'r--', label='Lý tưởng')
+plt.xlabel('log(1 + Monetary) thực tế')
+plt.ylabel('log(1 + Monetary) dự báo')
+plt.title('Thực tế vs Dự báo (log scale)')
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+### Diễn giải hệ số (mô hình dùng biến đã chuẩn hóa)
+
+Vì đã chuẩn hóa, hệ số cho biết: khi biến tăng 1 độ lệch chuẩn thì **log(1+Monetary)** thay đổi trung bình bao nhiêu. Hệ số dương → biến tăng thì giá trị khách hàng (Monetary) tăng.
+
+coef_df = pd.DataFrame({
+    'Biến': model.params.index,
+    'Hệ số': model.params.values,
+    'Std err': model.bse.values,
+    'p-value': model.pvalues.values,
+    '[0.025': model.conf_int()[0].values,
+    '0.975]': model.conf_int()[1].values
+})
+coef_df
+
+---
+## Tóm tắt
+
+1. **Dữ liệu:** Đã làm sạch, tạo Revenue và bảng customer với Recency, Frequency, Monetary, AvgOrderValue, TotalQuantity, NumProducts, Country.
+2. **Phân bố:** Các biến Monetary, Frequency lệch phải; kiểm định normality cho thấy không chuẩn → dùng log(1+Monetary) làm Y.
+3. **Mô hình:** Đa hồi quy OLS với Y = log(1+Monetary), các biến Recency, Frequency, AvgOrderValue, TotalQuantity, NumProducts, IsUK; đã kiểm tra residual, VIF, Cook's distance.
+4. **Đánh giá:** Báo cáo R², MAE, RMSE, MAPE trên test set và diễn giải hệ số.
