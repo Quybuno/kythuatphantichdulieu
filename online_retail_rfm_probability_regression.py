@@ -154,12 +154,32 @@ def clean_transactions(df_raw: pd.DataFrame) -> pd.DataFrame:
     df = df.dropna(subset=["CustomerID"]).copy()
     df["CustomerID"] = df["CustomerID"].astype(int)
 
-    # Outlier diagnostics (do not auto-drop: could be real bulk orders)
-    q1 = df["Quantity"].quantile(0.25)
-    q3 = df["Quantity"].quantile(0.75)
-    iqr = q3 - q1
-    outlier_mask = (df["Quantity"] < q1 - 3 * iqr) | (df["Quantity"] > q3 + 3 * iqr)
-    outlier_count = int(outlier_mask.sum())
+    # Parse date and remove invalid rows before modeling.
+    df["InvoiceDate"] = pd.to_datetime(df["InvoiceDate"], errors="coerce")
+    removed_bad_date = int(df["InvoiceDate"].isna().sum())
+    df = df.dropna(subset=["InvoiceDate"]).copy()
+
+    # IQR-based transactional outlier filtering for Quantity and UnitPrice.
+    def filter_iqr(
+        data: pd.DataFrame, col: str, whisker: float = 3.0, non_negative: bool = True
+    ) -> Tuple[pd.DataFrame, int]:
+        s = data[col].astype(float)
+        q1, q3 = s.quantile([0.25, 0.75])
+        iqr = q3 - q1
+        if iqr == 0:
+            return data, 0
+        lower = q1 - whisker * iqr
+        upper = q3 + whisker * iqr
+        if non_negative:
+            lower = max(lower, 0)
+        keep_mask = (s >= lower) & (s <= upper)
+        removed = int((~keep_mask).sum())
+        return data[keep_mask].copy(), removed
+
+    df, removed_qty_outlier = filter_iqr(df, "Quantity", whisker=3.0, non_negative=True)
+    df, removed_price_outlier = filter_iqr(df, "UnitPrice", whisker=3.0, non_negative=True)
+
+    df["Revenue"] = df["Quantity"] * df["UnitPrice"]
 
     rows_after = len(df)
     rows_removed = rows_before - rows_after
@@ -169,31 +189,19 @@ def clean_transactions(df_raw: pd.DataFrame) -> pd.DataFrame:
     print(f"- Removed cancelled invoices: {removed_cancelled:,}")
     print(f"- Removed non-positive Quantity/UnitPrice: {removed_non_positive:,}")
     print(f"- Removed missing CustomerID: {removed_missing_customer:,}")
+    print(f"- Removed invalid InvoiceDate: {removed_bad_date:,}")
+    print(f"- Removed Quantity outliers (IQR): {removed_qty_outlier:,}")
+    print(f"- Removed UnitPrice outliers (IQR): {removed_price_outlier:,}")
     print(f"- Total removed: {rows_removed:,}")
     print(f"- Remaining rows: {rows_after:,}")
-    print(f"- Quantity outliers (3*IQR rule, kept): {outlier_count:,}")
-    if outlier_count > 0:
-        print("- Top outlier Quantity rows:")
-        print(df.loc[outlier_mask, ["InvoiceNo", "Quantity", "UnitPrice", "Description"]].nlargest(10, "Quantity"))
+    print("\nHead after cleaning:")
+    print(df[["InvoiceNo", "CustomerID", "InvoiceDate", "Quantity", "UnitPrice", "Revenue"]].head())
     return df
 
 
 def prepare_transactions(df_clean: pd.DataFrame) -> pd.DataFrame:
-    df = df_clean.copy()
-    # Parse robustly with UTC then drop timezone to keep day arithmetic consistent.
-    df["InvoiceDate"] = pd.to_datetime(df["InvoiceDate"], errors="coerce", utc=True)
-    df["InvoiceDate"] = df["InvoiceDate"].dt.tz_convert(None)
-    df = df.dropna(subset=["InvoiceDate"]).copy()
-    df["Revenue"] = df["Quantity"] * df["UnitPrice"]
-    negative_prices = int((df["UnitPrice"] < 0).sum())
-    huge_orders = int((df["Quantity"] > 1000).sum())
-    if negative_prices > 0:
-        print(f"[WARN] Negative prices found after cleaning: {negative_prices:,}")
-    if huge_orders > 0:
-        print(f"[WARN] Very large quantity (>1000) rows: {huge_orders:,}")
-    print("\n[OK] Added Revenue and normalized InvoiceDate.")
-    print(df[["InvoiceNo", "InvoiceDate", "Quantity", "UnitPrice", "Revenue"]].head())
-    return df
+    # Backward-compatible no-op: clean_transactions already performs this step.
+    return df_clean.copy()
 
 
 def compute_rfm(df_clean: pd.DataFrame) -> pd.DataFrame:
@@ -216,6 +224,76 @@ def compute_rfm(df_clean: pd.DataFrame) -> pd.DataFrame:
     print(f"- Customers after Monetary > 0: {after:,}")
     print(rfm.head())
     return rfm
+
+
+def cap_rfm_outliers(rfm: pd.DataFrame) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    out = rfm.copy()
+
+    def cap_outliers_iqr(
+        series: pd.Series,
+        whisker: float = 1.5,
+        cap_lower: bool = True,
+        cap_upper: bool = True,
+    ) -> Tuple[pd.Series, float, float, float, float]:
+        s = series.dropna().astype(float)
+        q1, q3 = s.quantile([0.25, 0.75])
+        iqr = q3 - q1
+        if iqr == 0:
+            return series, q1, q3, q1, q3
+
+        lower = q1 - whisker * iqr
+        upper = q3 + whisker * iqr
+        capped = series.copy()
+        if cap_lower:
+            capped = capped.clip(lower=lower)
+        if cap_upper:
+            capped = capped.clip(upper=upper)
+        return capped, q1, q3, lower, upper
+
+    outlier_rows: List[Dict[str, Any]] = []
+    config = [
+        ("Recency", 1.5, True, True),
+        ("Frequency", 1.5, True, True),
+        ("Monetary", 3.0, False, True),
+    ]
+
+    for col, whisker, cap_lower, cap_upper in config:
+        original = out[col].copy()
+        capped, q1, q3, lower, upper = cap_outliers_iqr(
+            original, whisker=whisker, cap_lower=cap_lower, cap_upper=cap_upper
+        )
+
+        # Keep variables inside natural domain.
+        if col == "Recency":
+            lower = max(lower, 0)
+            capped = capped.clip(lower=0)
+        elif col == "Frequency":
+            lower = max(lower, 1)
+            capped = capped.clip(lower=1)
+        elif col == "Monetary":
+            capped = capped.clip(lower=0)
+
+        n_capped = int((capped != original).sum())
+
+        out[f"{col}_raw"] = original
+        out[col] = capped
+
+        outlier_rows.append(
+            {
+                "variable": col,
+                "Q1": q1,
+                "Q3": q3,
+                "lower_cap": lower,
+                "upper_cap": upper,
+                "n_capped": n_capped,
+                "pct_capped": n_capped / len(out) if len(out) > 0 else 0.0,
+            }
+        )
+
+    summary = pd.DataFrame(outlier_rows)
+    print("\nRFM outlier capping summary:")
+    print(summary)
+    return out, summary
 
 
 def add_country_info(rfm: pd.DataFrame, df_clean: pd.DataFrame) -> pd.DataFrame:
@@ -264,42 +342,60 @@ def distribution_analysis(rfm: pd.DataFrame) -> None:
     print("\nSkewness and kurtosis:")
     print(dist_df)
 
-    fig, axes = plt.subplots(2, 3, figsize=(18, 10))
+    fig, axes = plt.subplots(
+        2,
+        3,
+        figsize=(26, 11),
+        gridspec_kw={"width_ratios": [1.2, 1.1, 1.5]},
+    )
     cols = ["Recency", "Frequency", "Monetary"]
     for idx, col in enumerate(cols):
         sns.histplot(rfm[col], bins=40, kde=True, ax=axes[0, idx], color="royalblue")
         axes[0, idx].set_title(f"Histogram - {col}")
         axes[0, idx].set_xlabel(col)
-        axes[0, idx].set_ylabel("Count")
+        axes[0, idx].set_ylabel("Absolute Frequency")
 
         sns.boxplot(x=rfm[col], ax=axes[1, idx], color="lightcoral")
         axes[1, idx].set_title(f"Boxplot - {col}")
         axes[1, idx].set_xlabel(col)
-        axes[1, idx].set_ylabel("")
+        axes[1, idx].set_ylabel("Value")
     plt.tight_layout()
     plt.show()
 
+    # Use raw columns for distribution diagnostics if available.
+    freq_col = "Frequency_raw" if "Frequency_raw" in rfm.columns else "Frequency"
+    mon_col = "Monetary_raw" if "Monetary_raw" in rfm.columns else "Monetary"
+    rec_col = "Recency_raw" if "Recency_raw" in rfm.columns else "Recency"
+    print(f"\nDistribution columns used: Recency={rec_col}, Frequency={freq_col}, Monetary={mon_col}")
+
     # Poisson check for Frequency
-    freq = rfm["Frequency"].astype(int)
+    freq = rfm[freq_col].astype(int)
     mu_freq = freq.mean()
     x_vals = np.arange(0, min(int(freq.max()), 20) + 1)
     poisson_pmf = stats.poisson.pmf(x_vals, mu=mu_freq)
-    poisson_expected_counts = poisson_pmf * len(freq)
-    freq_for_viz = freq[freq <= 20]
+    poisson_expected_counts = poisson_pmf * len(freq)  # absolute expected counts
+    observed_counts = freq.value_counts().sort_index().reindex(x_vals, fill_value=0)
 
-    fig, axes = plt.subplots(1, 2, figsize=(16, 6))
-    axes[0].hist(
-        freq_for_viz,
-        bins=np.arange(0, 22, 1) - 0.5,
+    fig, axes = plt.subplots(
+        1,
+        2,
+        figsize=(24, 8),
+        gridspec_kw={"width_ratios": [1.1, 1.5]},
+    )
+    axes[0].bar(
+        x_vals,
+        observed_counts.values,
         alpha=0.6,
         color="steelblue",
         edgecolor="black",
-        label=f"Observed <=20 (n={len(freq_for_viz)}/{len(freq)})",
+        label=f"Observed absolute counts <=20 (n={int(observed_counts.sum())}/{len(freq)})",
     )
-    axes[0].plot(x_vals, poisson_expected_counts, "o-", color="darkorange", label="Poisson expected")
+    axes[0].plot(
+        x_vals, poisson_expected_counts, "o-", color="darkorange", label="Poisson expected (absolute)"
+    )
     axes[0].set_title("Frequency: Observed vs Poisson")
     axes[0].set_xlabel("Frequency")
-    axes[0].set_ylabel("Count")
+    axes[0].set_ylabel("Absolute Frequency")
     axes[0].set_xlim(-0.5, 20.5)
     axes[0].set_xticks(range(0, 21, 2))
     axes[0].legend()
@@ -333,16 +429,25 @@ def distribution_analysis(rfm: pd.DataFrame) -> None:
         print("Conclusion: not enough evidence to reject H0.")
 
     # Log-normal check for Monetary
-    mon = rfm["Monetary"].copy()
+    mon = rfm[mon_col].copy()
     mon_safe = mon.clip(lower=1e-9)
+    # Avoid visual compression from a few extreme right-tail values.
+    mon_plot_upper = float(mon_safe.quantile(0.99))
+    mon_plot = mon_safe[mon_safe <= mon_plot_upper]
     log_mon = np.log(mon_safe)
     shape_ln, loc_ln, scale_ln = stats.lognorm.fit(mon_safe, floc=0)
 
-    fig, axes = plt.subplots(2, 3, figsize=(20, 12))
-    sns.histplot(mon, bins=40, kde=True, ax=axes[0, 0], color="royalblue")
-    axes[0, 0].set_title("Histogram Monetary")
+    fig, axes = plt.subplots(
+        2,
+        3,
+        figsize=(32, 13),
+        gridspec_kw={"width_ratios": [1.8, 1.2, 1.4]},
+    )
+    sns.histplot(mon_plot, bins=40, kde=True, ax=axes[0, 0], color="royalblue")
+    axes[0, 0].set_title("Histogram Monetary (zoom to P99)")
     axes[0, 0].set_xlabel("Monetary")
-    axes[0, 0].set_ylabel("Count")
+    axes[0, 0].set_ylabel("Absolute Frequency")
+    axes[0, 0].set_xlim(0, mon_plot_upper)
 
     sns.histplot(log_mon, bins=40, kde=True, ax=axes[0, 1], color="seagreen")
     axes[0, 1].set_title("Histogram Log(Monetary)")
@@ -350,43 +455,56 @@ def distribution_analysis(rfm: pd.DataFrame) -> None:
     axes[0, 1].set_ylabel("Count")
 
     probplot(mon, dist="norm", plot=axes[0, 2])
-    axes[0, 2].set_title("Q-Q: Monetary vs Normal")
+    axes[0, 2].set_title("Q-Q baseline: Monetary vs Normal")
     axes[0, 2].set_xlabel("Theoretical quantiles")
     axes[0, 2].set_ylabel("Sample quantiles")
 
     probplot(log_mon, dist="norm", plot=axes[1, 0])
-    axes[1, 0].set_title("Q-Q: Log(Monetary) vs Normal")
+    axes[1, 0].set_title("Q-Q check: log(Monetary) vs Normal")
     axes[1, 0].set_xlabel("Theoretical quantiles")
     axes[1, 0].set_ylabel("Sample quantiles")
 
-    x_grid = np.linspace(mon.min(), mon.quantile(0.995), 500)
+    x_grid = np.linspace(mon_safe.min(), mon_plot_upper, 500)
     pdf_lognorm = stats.lognorm.pdf(x_grid, s=shape_ln, loc=loc_ln, scale=scale_ln)
-    axes[1, 1].hist(mon, bins=40, density=True, alpha=0.6, color="slateblue", label="Observed density")
+    axes[1, 1].hist(
+        mon_plot, bins=40, density=True, alpha=0.6, color="slateblue", label="Observed density (<=P99)"
+    )
     axes[1, 1].plot(x_grid, pdf_lognorm, "r-", lw=2, label="Fitted log-normal PDF")
-    axes[1, 1].set_title("Monetary with fitted Log-normal")
+    axes[1, 1].set_title("Monetary with fitted Log-normal (zoom to P99)")
     axes[1, 1].set_xlabel("Monetary")
     axes[1, 1].set_ylabel("Density")
+    axes[1, 1].set_xlim(0, mon_plot_upper)
     axes[1, 1].legend()
 
-    compare_df = pd.DataFrame({"Monetary": mon, "Log_Monetary": log_mon})
-    compare_melt = compare_df.melt(var_name="Variable", value_name="Value")
-    sns.boxplot(data=compare_melt, x="Variable", y="Value", ax=axes[1, 2], palette="Set2")
-    axes[1, 2].set_title("Boxplot: Monetary vs Log(Monetary)")
-    axes[1, 2].set_xlabel("Variable")
-    axes[1, 2].set_ylabel("Value")
+    # Separate scales to avoid flattened Log(Monetary) boxplot.
+    parent_spec = axes[1, 2].get_subplotspec()
+    axes[1, 2].remove()
+    inner = parent_spec.subgridspec(1, 2, wspace=0.35)
+    ax_box_mon = fig.add_subplot(inner[0, 0])
+    ax_box_log = fig.add_subplot(inner[0, 1])
+
+    sns.boxplot(y=mon_plot, ax=ax_box_mon, color="teal", showfliers=False)
+    ax_box_mon.set_title("Boxplot Monetary")
+    ax_box_mon.set_xlabel("")
+    ax_box_mon.set_ylabel("Monetary")
+
+    sns.boxplot(y=log_mon, ax=ax_box_log, color="mediumpurple", showfliers=False)
+    ax_box_log.set_title("Boxplot Log(Monetary)")
+    ax_box_log.set_xlabel("")
+    ax_box_log.set_ylabel("Log(Monetary)")
 
     plt.tight_layout()
     plt.show()
     print(f"\nFitted log-normal params: shape={shape_ln:.4f}, scale={scale_ln:.4f}, loc={loc_ln:.4f}")
 
     # Empirical probabilities
-    p_freq_gt_5 = (rfm["Frequency"] > 5).mean()
-    p_mon_gt_1000 = (rfm["Monetary"] > 1000).mean()
-    p_rec_lt_30 = (rfm["Recency"] < 30).mean()
-    p_joint = ((rfm["Recency"] < 30) & (rfm["Monetary"] > 1000)).mean()
-    mask_freq_gt_5 = rfm["Frequency"] > 5
+    p_freq_gt_5 = (rfm[freq_col] > 5).mean()
+    p_mon_gt_1000 = (rfm[mon_col] > 1000).mean()
+    p_rec_lt_30 = (rfm[rec_col] < 30).mean()
+    p_joint = ((rfm[rec_col] < 30) & (rfm[mon_col] > 1000)).mean()
+    mask_freq_gt_5 = rfm[freq_col] > 5
     p_cond = (
-        ((rfm["Monetary"] > 1000) & mask_freq_gt_5).sum() / mask_freq_gt_5.sum()
+        ((rfm[mon_col] > 1000) & mask_freq_gt_5).sum() / mask_freq_gt_5.sum()
         if mask_freq_gt_5.sum() > 0
         else np.nan
     )
@@ -433,7 +551,7 @@ def prepare_features_for_regression(rfm: pd.DataFrame) -> Tuple[pd.DataFrame, Li
 def correlation_analysis(rfm_model: pd.DataFrame) -> None:
     corr_cols = ["Recency", "Frequency", "Monetary", "Log_Monetary", "Log_Frequency"]
     corr_matrix = rfm_model[corr_cols].corr()
-    plt.figure(figsize=(8, 6))
+    plt.figure(figsize=(14, 8))
     sns.heatmap(corr_matrix, annot=True, cmap="coolwarm", fmt=".3f", linewidths=0.5)
     plt.title("Correlation heatmap")
     plt.xlabel("Variables")
@@ -604,7 +722,12 @@ def check_model_assumptions(best_model: RegressionResultsWrapper, x4_const: pd.D
     fitted = best_model.fittedvalues
     std_resid = (residuals - residuals.mean()) / residuals.std(ddof=1)
 
-    fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+    fig, axes = plt.subplots(
+        2,
+        2,
+        figsize=(20, 10),
+        gridspec_kw={"width_ratios": [1.0, 1.25]},
+    )
     sns.histplot(residuals, kde=True, bins=40, ax=axes[0, 0], color="teal")
     axes[0, 0].set_title("Residual histogram")
     axes[0, 0].set_xlabel("Residual")
@@ -623,7 +746,7 @@ def check_model_assumptions(best_model: RegressionResultsWrapper, x4_const: pd.D
 
     axes[1, 1].scatter(fitted, np.sqrt(np.abs(std_resid)), alpha=0.4, color="darkgreen")
     axes[1, 1].set_title("Scale-location")
-    axes[1, 1].set_xlabel("Fitted values")
+    axes[1, 1].set_xlabel("Fitted")
     axes[1, 1].set_ylabel("Sqrt(|standardized residuals|)")
     plt.tight_layout()
     plt.show()
@@ -653,7 +776,7 @@ def check_model_assumptions(best_model: RegressionResultsWrapper, x4_const: pd.D
         robust_model = best_model.get_robustcov_results(cov_type="HC3")
         print(robust_model.summary())
 
-    plt.figure(figsize=(8, 4))
+    plt.figure(figsize=(14, 5))
     plot_acf(residuals, lags=30)
     plt.title("Residual ACF (up to lag 30)")
     plt.tight_layout()
@@ -784,6 +907,7 @@ def main() -> None:
     df_clean = prepare_transactions(df_clean)
 
     rfm = compute_rfm(df_clean)
+    rfm, _ = cap_rfm_outliers(rfm)
     rfm = add_country_info(rfm, df_clean)
 
     distribution_analysis(rfm)
